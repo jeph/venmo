@@ -298,49 +298,44 @@ struct DbusSecretServiceProbe;
 #[cfg(any(target_os = "linux", all(test, unix)))]
 impl SecretServiceProbe for DbusSecretServiceProbe {
     fn availability(&self) -> Result<SecretServiceAvailability, SecretServiceProbeError> {
-        let connection = match zbus::blocking::Connection::session() {
-            Ok(connection) => connection,
-            Err(source) if session_bus_is_absent(&source) => {
-                return Ok(SecretServiceAvailability::Absent);
-            }
-            Err(source) => return Err(SecretServiceProbeError::Connect { source }),
-        };
-        let proxy = zbus::blocking::fdo::DBusProxy::new(&connection)
-            .map_err(|source| SecretServiceProbeError::Query { source })?;
-        let service_name =
-            zbus::names::BusName::from_static_str(SECRET_SERVICE_NAME).map_err(|source| {
-                SecretServiceProbeError::Query {
-                    source: source.into(),
+        zbus::block_on(async {
+            let connection = match zbus::Connection::session().await {
+                Ok(connection) => connection,
+                Err(source) if session_bus_is_absent(&source) => {
+                    return Ok(SecretServiceAvailability::Absent);
                 }
-            })?;
-        if proxy
-            .name_has_owner(service_name)
-            .map_err(|source| SecretServiceProbeError::Query {
-                source: source.into(),
-            })?
-        {
-            return Ok(SecretServiceAvailability::Running);
-        }
-        let activatable =
-            proxy
-                .list_activatable_names()
-                .map_err(|source| SecretServiceProbeError::Query {
-                    source: source.into(),
-                })?;
-        if activatable
-            .iter()
-            .any(|name| name.as_ref() == SECRET_SERVICE_NAME)
-        {
-            Ok(SecretServiceAvailability::Activatable)
-        } else {
-            Ok(SecretServiceAvailability::Absent)
-        }
+                Err(source) => return Err(SecretServiceProbeError::Connect { source }),
+            };
+            query_secret_service(&connection)
+                .await
+                .map_err(|source| SecretServiceProbeError::Query { source })
+        })
+    }
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+async fn query_secret_service(
+    connection: &zbus::Connection,
+) -> Result<SecretServiceAvailability, zbus::Error> {
+    let proxy = zbus::fdo::DBusProxy::new(connection).await?;
+    let service_name = zbus::names::BusName::from_static_str(SECRET_SERVICE_NAME)?;
+    if proxy.name_has_owner(service_name).await? {
+        return Ok(SecretServiceAvailability::Running);
+    }
+    let activatable = proxy.list_activatable_names().await?;
+    if activatable
+        .iter()
+        .any(|name| name.as_ref() == SECRET_SERVICE_NAME)
+    {
+        Ok(SecretServiceAvailability::Activatable)
+    } else {
+        Ok(SecretServiceAvailability::Absent)
     }
 }
 
 #[cfg(any(target_os = "linux", all(test, unix)))]
 fn session_bus_is_absent(error: &zbus::Error) -> bool {
-    let zbus::Error::InputOutput(source) = error else {
+    let zbus::Error::Connection(source, _) = error else {
         return false;
     };
     matches!(
@@ -441,23 +436,41 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn only_absent_session_bus_endpoints_are_treated_as_no_keyring() {
+    fn only_absent_session_bus_endpoints_are_treated_as_no_keyring() -> Result<(), zbus::Error> {
+        let address: zbus::Address = "unix:path=/synthetic/bus".parse()?;
+        let connection_error = |kind| {
+            zbus::Error::Connection(Arc::new(io::Error::from(kind)), Box::new(address.clone()))
+        };
+
         for kind in [
             io::ErrorKind::NotFound,
             io::ErrorKind::ConnectionRefused,
             io::ErrorKind::NotConnected,
         ] {
-            let error = zbus::Error::InputOutput(Arc::new(io::Error::from(kind)));
-            assert!(session_bus_is_absent(&error));
+            assert!(session_bus_is_absent(&connection_error(kind)));
         }
 
         for error in [
-            zbus::Error::InputOutput(Arc::new(io::Error::from(io::ErrorKind::PermissionDenied))),
-            zbus::Error::InputOutput(Arc::new(io::Error::from(io::ErrorKind::TimedOut))),
+            connection_error(io::ErrorKind::PermissionDenied),
+            connection_error(io::ErrorKind::TimedOut),
             zbus::Error::InvalidReply,
             zbus::Error::Address("synthetic invalid address".to_owned()),
         ] {
             assert!(!session_bus_is_absent(&error));
         }
+        Ok(())
+    }
+
+    /// Pins the shape of zbus's own connection failure, which decides whether Linux systems
+    /// without a session bus reach the XDG fallback.
+    #[test]
+    #[cfg(unix)]
+    fn a_missing_session_bus_socket_is_reported_as_absent() {
+        let address = format!("unix:path=/tmp/venmo-missing-bus-{}", uuid::Uuid::new_v4());
+        let builder = zbus::connection::Builder::address(address.as_str());
+
+        let error = zbus::block_on(builder.build()).err();
+
+        assert!(error.as_ref().is_some_and(session_bus_is_absent));
     }
 }
